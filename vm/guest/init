@@ -1,0 +1,44 @@
+#!/bin/sh
+export PATH=/bin:/sbin:/usr/bin
+umask 077
+mount -t devtmpfs devtmpfs /dev
+mount -t proc proc /proc
+mount -t sysfs sysfs /sys
+mount -t tmpfs -o mode=0700,size=4m tmpfs /tmp
+mount -t tmpfs -o mode=0700,size=1m tmpfs /run
+exec </dev/console >/dev/console 2>&1
+echo "IH:INIT"
+case " $(cat /proc/cmdline) " in
+    *" ikagg=1 "*)
+        [ -r /lib/load-rt9.sh ] || exit 1
+        . /lib/load-rt9.sh
+        [ "$(cat /sys/module/rt2800usb/parameters/n14_rxagg)" = Y ] || exit 1
+        echo "IH:RXAGG"
+        ;;
+    *) . /lib/load-kmod.sh ;;
+esac
+ifconfig lo up
+try_vsock=0
+case " $(cat /proc/cmdline) " in
+    *" ikvsock=1 "*)
+        if [ -r /lib/load-vsock.sh ]; then
+            . /lib/load-vsock.sh
+            try_vsock=1
+        fi
+        ;;
+esac
+# Private VM bridge only. Retain MTU 1500 on guests without jumbo support.
+ifconfig eth0 mtu 4000 || echo "IH:MTU_DEFAULT"
+if ifconfig eth0 10.245.77.2 netmask 255.255.255.0 up; then
+    echo "IH:ETH"
+    /linkagent
+elif [ "$try_vsock" = 1 ]; then
+    /linkagent
+else
+    echo "IH:ETH_ERROR"
+fi
+rm -f /tmp/wpa.conf
+echo "IH:END"
+sleep 2
+/bin/busybox poweroff -f
+exit 1

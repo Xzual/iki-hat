@@ -1,0 +1,1044 @@
+--- a/src/core/rvvm.c
++++ b/src/core/rvvm.c
+@@ -393,6 +393,40 @@
+ 
+ #endif
+ 
++#if defined(HOST_TARGET_LINUX) && !defined(USE_THREAD_EMU)
++// The device loop runs at 60 Hz. Busy Linux harts also need their own
++// deadlines checked between device ticks. Caller holds global_lock.
++static uint64_t rvvm_busy_timer_ns(void)
++{
++    uint64_t next = CONDVAR_INFINITE;
++    vector_foreach (global_machines, m) {
++        rvvm_machine_t* machine = vector_at(global_machines, m);
++        if (atomic_load_uint32(&machine->power_state) != RVVM_POWER_ON) continue;
++        vector_foreach (machine->harts, i) {
++            rvvm_hart_t* vm = vector_at(machine->harts, i);
++            // A hart sleeping in WFI already waits on its own exact timer.
++            if (condvar_waiters(vm->wfi_cond)) continue;
++            riscv_hart_check_timer(vm);
++            uint64_t mt = rvtimecmp_get(&vm->mtimecmp);
++            uint64_t st = rvtimecmp_get(&vm->stimecmp);
++            uint64_t deadline = EVAL_MIN(mt, st);
++            uint64_t now = rvtimer_get(&machine->timer);
++            uint64_t hz = rvtimer_freq(&machine->timer);
++            // Bound retries on an already delivered interrupt. Recheck
++            // within 2 ms if the guest arms an earlier timer while we sleep.
++            uint64_t ns = 2000000ULL;
++            if (deadline <= now) ns = 500000ULL;
++            else if (deadline - now < hz / 500) {
++                ns = rvtimer_convert_freq(deadline - now, hz, 1000000000ULL);
++                ns = EVAL_MAX(ns, 500000ULL);
++            }
++            next = EVAL_MIN(next, ns);
++        }
++    }
++    return next;
++}
++#endif
++
+ static void* rvvm_eventloop(void* manual)
+ {
+     bool running = true;
+@@ -412,10 +446,22 @@
+         rvvm_restrict_this_thread();
+     }
+ 
++#if defined(HOST_TARGET_LINUX) && !defined(USE_THREAD_EMU)
++    const bool guest_timers = rvvm_has_arg("initrd") && rvvm_has_arg("nogui") && !rvvm_has_arg("timer60");
++#endif
+     while (running) {
+         bool tick = rvtimecmp_pending(&cmp);
+         if (!tick) {
+-            tick = condvar_wait_ns(eventloop_cond, rvtimecmp_delay_ns(&cmp));
++            uint64_t wait = CONDVAR_INFINITE;
++#if defined(HOST_TARGET_LINUX) && !defined(USE_THREAD_EMU)
++            if (guest_timers) {
++                scoped_spin_lock (&global_lock) {
++                    wait = rvvm_busy_timer_ns();
++                }
++            }
++#endif
++            uint64_t until_tick = rvtimecmp_delay_ns(&cmp);
++            tick = condvar_wait_ns(eventloop_cond, EVAL_MIN(wait, until_tick));
+         }
+         if (tick) {
+             uint64_t next = rvtimecmp_get(&cmp) + delay;
+@@ -641,6 +687,21 @@
+         size_t kernel_offset = machine->rv64 ? 0x200000U : 0x400000U;
+         size_t kernel_size   = machine->mem.size > kernel_offset ? machine->mem.size - kernel_offset : 0;
+         machine->kernel_file = file_reopen_check_size(machine->kernel_file, path, kernel_size);
++        // Iki Hat: expose the initial RAM filesystem to Linux via /chosen.
++        if (machine->kernel_file && rvvm_getarg("initrd")) {
++            rvfile_t *img = rvopen(rvvm_getarg("initrd"), 0);
++            if (!img) return false;
++            size_t n = rvfilesize(img);
++            size_t offset = align_size_down(machine->mem.size / 2, 0x200000);
++            bool ok = n && n < machine->mem.size / 4 &&
++                      kernel_offset + rvfilesize(machine->kernel_file) < offset &&
++                      rvread(img, ((uint8_t*)machine->mem.data) + offset, n, 0) == n;
++            rvclose(img);
++            if (!ok) return false;
++            struct fdt_node* chosen = fdt_node_find(machine->fdt, "chosen");
++            fdt_node_add_prop_u64(chosen, "linux,initrd-start", machine->mem.addr + offset);
++            fdt_node_add_prop_u64(chosen, "linux,initrd-end", machine->mem.addr + offset + n);
++        }
+         return !!machine->kernel_file;
+     }
+     return false;
+@@ -758,7 +819,7 @@
+ {
+     if (machine) {
+         // Handled by eventloop
+-        atomic_store_uint32_relax(&machine->power_state, reset ? RVVM_POWER_RESET : RVVM_POWER_OFF);
++        atomic_store_uint32_relax(&machine->power_state, (reset && !rvvm_has_arg("initrd")) ? RVVM_POWER_RESET : RVVM_POWER_OFF);
+         rvvm_wake_eventloop();
+     }
+ }
+--- a/src/core/rvvm.h
++++ b/src/core/rvvm.h
+@@ -33,7 +33,7 @@
+ #include <rvjit/rvjit.h>
+ #endif
+ 
+-#define RVVM_TLB_SIZE      256 // Always nonzero & power of 2 (32, 64..)
++#define RVVM_TLB_SIZE      512 // Always nonzero & power of 2 (32, 64..)
+ #define RVVM_TLB_MASK      (RVVM_TLB_SIZE - 1)
+ 
+ #define RVVM_RVV_VLEN      256
+--- /dev/null
++++ b/src/devices/ih_stream.c
+@@ -0,0 +1,293 @@
++// SPDX-License-Identifier: GPL-3.0-or-later
++// Minimal guest-initiated virtio-vsock STREAM peer for Iki Hat.
++// No listeners, DNS, arbitrary destinations or host filesystem sockets.
++#ifndef _GNU_SOURCE
++#define _GNU_SOURCE
++#endif
++#include "ih_stream.h"
++#if defined(__linux__)
++#include <string.h>
++#include <stdlib.h>
++#include <unistd.h>
++#include <errno.h>
++#include <poll.h>
++#include <sys/socket.h>
++#include <netinet/in.h>
++#include <netinet/tcp.h>
++
++enum { HDR=44, MAX_PEERS=96, WINDOW=256*1024, RESET_Q=64 };
++enum { REQUEST=1, RESPONSE, RST, SHUTDOWN, RW, CREDIT, ASK };
++enum { SHUT_RX=1, SHUT_TX=2 };
++
++struct peer {
++    int fd;
++    uint32_t port, sent, remote_fwd, remote_buf, fwd, advertised;
++    bool connecting, reply, readable, credit, eof, write_closed;
++    unsigned shutdown;
++    uint8_t *buffer;
++    size_t head, used;
++};
++struct ih_stream {
++    uint16_t port;
++    struct peer p[MAX_PEERS];
++    unsigned next, limit, first, nreset;
++    struct { uint32_t src, dst; } resets[RESET_Q];
++};
++
++static uint32_t get32(const uint8_t *b)
++{
++    return b[0] | b[1]<<8 | b[2]<<16 | (uint32_t)b[3]<<24;
++}
++static void put32(uint8_t *b, uint32_t v)
++{
++    b[0]=v; b[1]=v>>8; b[2]=v>>16; b[3]=v>>24;
++}
++static size_t frame(uint8_t *b, uint32_t src, uint32_t dst, unsigned op, size_t len, unsigned flags, struct peer *p)
++{
++    put32(b,2); put32(b+4,0); put32(b+8,3); put32(b+12,0);
++    put32(b+16,src); put32(b+20,dst); put32(b+24,len);
++    put32(b+28,1u | (op<<16)); put32(b+32,flags);
++    put32(b+36,p ? WINDOW : 0); put32(b+40,p ? p->fwd : 0);
++    if (p) {
++        p->advertised=p->fwd;
++        p->credit=false;
++    }
++    return HDR+len;
++}
++
++struct ih_stream *ih_create(uint16_t port)
++{
++    if (port<1024) return NULL;
++    struct ih_stream *s=calloc(1,sizeof(*s));
++    if (!s) return NULL;
++    s->port=port;
++    for (unsigned i=0;i<MAX_PEERS;i++) s->p[i].fd=-1;
++    return s;
++}
++static void drop_peer(struct peer *p)
++{
++    if (p->fd>=0) close(p->fd);
++    free(p->buffer);
++    memset(p,0,sizeof(*p));
++    p->fd=-1;
++}
++void ih_free(struct ih_stream *s)
++{
++    if (!s) return;
++    for (unsigned i=0;i<s->limit;i++) drop_peer(s->p+i);
++    free(s);
++}
++static void queue_reset(struct ih_stream *s, uint32_t src, uint32_t dst)
++{
++    if (s->nreset==RESET_Q) return;
++    unsigned n=(s->first+s->nreset++)%RESET_Q;
++    s->resets[n].src=src;
++    s->resets[n].dst=dst;
++}
++static void reset_peer(struct ih_stream *s, struct peer *p)
++{
++    queue_reset(s,s->port,p->port);
++    drop_peer(p);
++}
++static bool dial_app(struct peer *p, uint16_t port)
++{
++    p->fd=socket(AF_INET,SOCK_STREAM|SOCK_CLOEXEC|SOCK_NONBLOCK,0);
++    if (p->fd<0) return false;
++    int one=1;
++    setsockopt(p->fd,IPPROTO_TCP,TCP_NODELAY,&one,sizeof(one));
++    struct sockaddr_in a={ .sin_family=AF_INET, .sin_port=htons(port),
++                           .sin_addr={.s_addr=htonl(INADDR_LOOPBACK)} };
++    if (connect(p->fd,(struct sockaddr *)&a,sizeof(a))<0) {
++        if (errno!=EINPROGRESS) return false;
++        p->connecting=true;
++    }
++    p->reply=true;
++    return true;
++}
++// Unsigned counts deliberately wrap at 4 GiB (virtio 5.10.6).
++static uint32_t available(struct peer *p)
++{
++    uint32_t in_flight=p->sent-p->remote_fwd;
++    return in_flight<p->remote_buf ? p->remote_buf-in_flight : 0;
++}
++static bool temporary(void)
++{
++    return errno==EINTR || errno==EAGAIN || errno==EWOULDBLOCK;
++}
++static bool forward(struct peer *p, const uint8_t *data, size_t n)
++{
++    if (p->used+n>WINDOW || (p->shutdown&SHUT_TX)) return false;
++    if (!p->used) {
++        ssize_t out=send(p->fd,data,n,MSG_NOSIGNAL);
++        if (out<0 && !temporary()) return false;
++        if (out>0) {
++            p->fwd+=out;
++            n-=out;
++            data+=out;
++        }
++        if (!n) return true;
++    }
++    // Allocate a bounded ring only when the Android consumer is behind.
++    if (!p->buffer && !(p->buffer=malloc(WINDOW))) return false;
++    size_t tail=(p->head+p->used)%WINDOW;
++    size_t first=n<WINDOW-tail ? n : WINDOW-tail;
++    memcpy(p->buffer+tail,data,first);
++    memcpy(p->buffer,data+first,n-first);
++    p->used+=n;
++    return true;
++}
++static void drain_peer(struct ih_stream *s, struct peer *p)
++{
++    while (p->used) {
++        size_t n=WINDOW-p->head;
++        if (n>p->used) n=p->used;
++        ssize_t out=send(p->fd,p->buffer+p->head,n,MSG_NOSIGNAL);
++        if (out<0 && temporary()) return;
++        if (out<=0) { reset_peer(s,p); return; }
++        p->used-=out;
++        p->head=(p->head+out)%WINDOW;
++        p->fwd+=out;
++    }
++    if ((p->shutdown&SHUT_TX) && !p->write_closed) {
++        shutdown(p->fd,SHUT_WR);
++        p->write_closed=true;
++    }
++    if (p->shutdown==(SHUT_RX|SHUT_TX)) reset_peer(s,p);
++}
++
++void ih_tx(struct ih_stream *s, const uint8_t *b, size_t len)
++{
++    if (len<HDR || get32(b)!=3 || get32(b+4) || get32(b+8)!=2 || get32(b+12)) return;
++    uint32_t src=get32(b+16),dst=get32(b+20),n=get32(b+24);
++    unsigned op=get32(b+28)>>16;
++    if (dst!=s->port || (get32(b+28)&65535)!=1 || n!=len-HDR ||
++        n>65536 || (op!=RW && n)) {
++        if (op!=RST) queue_reset(s,dst,src);
++        return;
++    }
++    struct peer *p=NULL,*empty=NULL;
++    for (unsigned i=0;i<s->limit;i++) {
++        if (s->p[i].fd<0) { if (!empty) empty=s->p+i; }
++        else if (s->p[i].port==src) { p=s->p+i; break; }
++    }
++    if (op==RST) { if (p) drop_peer(p); return; }
++    if (op==REQUEST && !p) {
++        if (!empty && s->limit<MAX_PEERS) empty=s->p+s->limit++;
++        if (!empty) { queue_reset(s,dst,src); return; }
++        p=empty;
++        p->port=src;
++        if (!dial_app(p,s->port)) { reset_peer(s,p); return; }
++    } else if (!p) {
++        queue_reset(s,dst,src);
++        return;
++    } else if (p->reply || op==REQUEST) {
++        reset_peer(s,p);
++        return;
++    }
++    p->remote_buf=get32(b+36);
++    p->remote_fwd=get32(b+40);
++    switch (op) {
++    case REQUEST: case CREDIT: break;
++    case ASK: p->credit=true; break;
++    case RW:
++        if (n && !forward(p,b+HDR,n)) reset_peer(s,p);
++        break;
++    case SHUTDOWN:
++        p->shutdown|=get32(b+32)&3;
++        drain_peer(s,p);
++        break;
++    default: reset_peer(s,p); break;
++    }
++}
++
++static bool can_read(struct peer *p)
++{
++    return !p->eof && !(p->shutdown&SHUT_RX) && available(p);
++}
++static bool needs_credit(struct peer *p)
++{
++    return p->credit || (uint32_t)(p->fwd-p->advertised)>=WINDOW/4;
++}
++size_t ih_rx(struct ih_stream *s, uint8_t *b, size_t capacity)
++{
++    if (capacity<HDR) return 0;
++    if (s->nreset) {
++        unsigned n=s->first;
++        s->first=(n+1)%RESET_Q;
++        s->nreset--;
++        return frame(b,s->resets[n].src,s->resets[n].dst,RST,0,0,NULL);
++    }
++    // Rotate through active sockets. Control, USB and bulk data share a queue.
++    for (unsigned i=0;i<s->limit;i++) {
++        if (s->next>=s->limit) s->next=0;
++        struct peer *p=s->p+s->next++;
++        if (p->fd<0 || p->connecting) continue;
++        if (p->reply) {
++            p->reply=false;
++            return frame(b,s->port,p->port,RESPONSE,0,0,p);
++        }
++        if (p->readable && can_read(p) && capacity>HDR) {
++            size_t n=capacity-HDR;
++            if (n>65536) n=65536;
++            if (n>available(p)) n=available(p);
++            ssize_t got=recv(p->fd,b+HDR,n,0);
++            if (got>0) {
++                p->sent+=got;
++                return frame(b,s->port,p->port,RW,got,0,p);
++            }
++            p->readable=false;
++            if (!got) {
++                p->eof=true;
++                return frame(b,s->port,p->port,SHUTDOWN,0,SHUT_TX,p);
++            }
++            if (!temporary()) {
++                uint32_t port=p->port;
++                drop_peer(p);
++                return frame(b,s->port,port,RST,0,0,NULL);
++            }
++        }
++        if (needs_credit(p)) return frame(b,s->port,p->port,CREDIT,0,0,p);
++    }
++    return 0;
++}
++
++void ih_wait(struct ih_stream *s, int wake, bool allow_rx)
++{
++    struct pollfd fds[MAX_PEERS+1];
++    struct peer *map[MAX_PEERS+1];
++    unsigned count=1;
++    fds[0]=(struct pollfd){.fd=wake,.events=POLLIN};
++    int timeout=(wake<0 || (allow_rx && s->nreset)) ? 0 : 100;
++    while (s->limit && s->p[s->limit-1].fd<0) s->limit--;
++    for (unsigned i=0;i<s->limit;i++) {
++        struct peer *p=s->p+i;
++        if (p->fd<0) continue;
++        short events=(p->connecting || p->used) ? POLLOUT : 0;
++        if (allow_rx && !p->connecting) {
++            if (p->reply || needs_credit(p) || (p->readable && can_read(p))) timeout=0;
++            if (can_read(p)) events|=POLLIN;
++        }
++        if (!events) continue;
++        map[count]=p;
++        fds[count++]=(struct pollfd){.fd=p->fd,.events=events};
++    }
++    if (poll(fds,count,timeout)<=0) return;
++    for (unsigned i=1;i<count;i++) {
++        short events=fds[i].revents;
++        if (!events) continue;
++        struct peer *p=map[i];
++        if (p->connecting) {
++            int err=0;
++            socklen_t len=sizeof(err);
++            if (getsockopt(p->fd,SOL_SOCKET,SO_ERROR,&err,&len)<0 || err) {
++                reset_peer(s,p);
++                continue;
++            }
++            p->connecting=false;
++        }
++        if (events&(POLLIN|POLLHUP|POLLERR|POLLNVAL)) p->readable=true;
++        if (p->used) drain_peer(s,p);
++    }
++}
++
++#endif
+--- /dev/null
++++ b/src/devices/ih_stream.h
+@@ -0,0 +1,13 @@
++// SPDX-License-Identifier: GPL-3.0-or-later
++#pragma once
++#include <stdint.h>
++#include <stddef.h>
++#include <stdbool.h>
++
++/* One worker per device. Only the configured app loopback port is reachable. */
++struct ih_stream;
++struct ih_stream *ih_create(uint16_t port);
++void ih_free(struct ih_stream *s);
++void ih_tx(struct ih_stream *s, const uint8_t *packet, size_t len);
++size_t ih_rx(struct ih_stream *s, uint8_t *packet, size_t capacity);
++void ih_wait(struct ih_stream *s, int wake_read_fd, bool allow_rx);
+--- /dev/null
++++ b/src/devices/ih_vsock.c
+@@ -0,0 +1,409 @@
++/* SPDX-License-Identifier: GPL-3.0-or-later
++ * İkiHat virtio-mmio v2 vsock, split rings, one fixed guest CID.
++ * Only the worker touches the stream backend. MMIO and DMA publication
++ * share a lock so resetting a queue synchronously stops access to its RAM.
++ */
++#include <util/feature_test.h>
++#include "ih_vsock.h"
++
++#if defined(__linux__)
++#include "ih_stream.h"
++
++#include <rvvm/rvvm_fdt.h>
++#include <rvvm/rvvm_irq.h>
++#include <rvvm/rvvm_region.h>
++#include <util/atomics.h>
++#include <util/mem_ops.h>
++#include <util/threading.h>
++
++#include <errno.h>
++#include <poll.h>
++#include <pthread.h>
++#include <stdlib.h>
++#include <string.h>
++#include <sys/eventfd.h>
++#include <unistd.h>
++
++enum { RX, TX, EVENT, NQUEUE };
++enum { DESC, AVAIL, USED, NRING };
++enum { QMAX = 256, HDR = 44, MAX_PACKET = 65536 + HDR, BATCH = 16 };
++enum { NEXT = 1, WRITE = 2 };
++enum { DRIVER_OK = 4, FEATURES_OK = 8, NEEDS_RESET = 64, FAILED = 128 };
++enum { IRQ_USED = 1, IRQ_CONFIG = 2 };
++
++struct ring {
++    uint64_t addr;
++    uint8_t* ptr;
++    size_t len;
++};
++
++struct queue {
++    struct ring ring[NRING];
++    uint32_t num;
++    uint16_t last;
++    bool ready;
++};
++
++struct vsock {
++    rvvm_machine_t* machine;
++    rvvm_irq_dev_t* intc;
++    rvvm_irq_t irq;
++    uint16_t port;
++    int wake;
++    pthread_mutex_t lock;
++    rvvm_thread_t* worker;
++    bool stopping, disconnect;
++    uint32_t status, isr, select, dev_sel, drv_sel, features[2];
++    struct queue queues[NQUEUE];
++    uint8_t packet[MAX_PACKET];
++};
++
++static void kick(struct vsock* v)
++{
++    uint64_t one = 1;
++    // EAGAIN means a wakeup is already pending.
++    while (write(v->wake, &one, sizeof(one)) < 0 && errno == EINTR) {}
++}
++
++static void set_isr(struct vsock* v, uint32_t isr)
++{
++    if (!!isr != !!v->isr) rvvm_irq_set(v->intc, v->irq, isr != 0);
++    v->isr = isr;
++}
++
++static void fault(struct vsock* v)
++{
++    v->status |= NEEDS_RESET;
++    v->disconnect = true;
++    set_isr(v, v->isr | IRQ_CONFIG);
++    kick(v);
++}
++
++// RVVM takes a physical address and size. Reject wraparound before
++// asking RVVM to resolve these to a contiguous range of guest RAM.
++static uint8_t* dma(struct vsock* v, uint64_t addr, size_t len)
++{
++    if (!len || addr > UINT64_MAX - len) return NULL;
++    return rvvm_get_dma_ptr(v->machine, addr, len);
++}
++
++static bool overlaps(const struct ring* r, uint64_t addr, size_t len)
++{
++    return addr < r->addr + r->len && r->addr < addr + len;
++}
++
++static bool touches_ring(struct vsock* v, uint64_t addr, size_t len)
++{
++    for (unsigned i = 0; i < NQUEUE; ++i) {
++        if (!v->queues[i].ready) continue;
++        for (unsigned j = 0; j < NRING; ++j) {
++            if (overlaps(&v->queues[i].ring[j], addr, len)) return true;
++        }
++    }
++    return false;
++}
++
++static bool setup_queue(struct vsock* v, struct queue* q)
++{
++    if (!q->num || q->num > QMAX || (q->num & (q->num - 1))) return false;
++    struct ring* r = q->ring;
++    if ((r[DESC].addr & 15) || (r[AVAIL].addr & 1) || (r[USED].addr & 3)) return false;
++    r[DESC].len = 16 * q->num;
++    r[AVAIL].len = 4 + 2 * q->num;
++    r[USED].len = 4 + 8 * q->num;
++    for (unsigned i = 0; i < NRING; ++i) {
++        r[i].ptr = dma(v, r[i].addr, r[i].len);
++        if (!r[i].ptr || touches_ring(v, r[i].addr, r[i].len)) return false;
++        for (unsigned j = 0; j < i; ++j) {
++            if (overlaps(&r[j], r[i].addr, r[i].len)) return false;
++        }
++    }
++    q->last = 0;
++    q->ready = true;
++    return true;
++}
++
++// Gather a single TX or scatter a single RX. Return -1 on malformed input,
++// 0 if no progress, 1 on completion. Only use locally captured descriptor
++// fields after validation; a guest may change the table at any point.
++static int transfer(struct vsock* v, struct ih_stream* stream, unsigned which, bool* posted)
++{
++    struct queue* q = &v->queues[which];
++    uint8_t* avail = q->ring[AVAIL].ptr;
++    uint8_t* used = q->ring[USED].ptr;
++    uint16_t pending = (uint16_t)(atomic_load_uint16_le(avail + 2) - q->last);
++    if (!pending) return 0;
++    if (pending > q->num) return -1;
++    unsigned slot = q->last & (q->num - 1);
++    uint16_t head = atomic_load_uint16_le(avail + 4 + slot * 2);
++    uint16_t id = head;
++    struct { uint8_t* ptr; size_t len; } seg[QMAX];
++    size_t count = 0, total = 0;
++    for (;;) {
++        if (count >= q->num || id >= q->num) return -1;
++        const uint8_t* d = q->ring[DESC].ptr + 16 * id;
++        uint64_t addr = atomic_load_uint64_le(d);
++        size_t len = atomic_load_uint32_le(d + 8);
++        uint16_t flags = atomic_load_uint16_le(d + 12);
++        if ((flags & ~NEXT) != (which == RX ? WRITE : 0) || len > MAX_PACKET - total) return -1;
++        uint8_t* ptr = dma(v, addr, len);
++        if (!ptr || touches_ring(v, addr, len)) return -1;
++        seg[count].ptr = ptr;
++        seg[count++].len = len;
++        total += len;
++        if (!(flags & NEXT)) break;
++        id = atomic_load_uint16_le(d + 14);
++    }
++    if (total < HDR) return -1;
++    size_t bytes = 0;
++    if (which == RX) {
++        bytes = ih_rx(stream, v->packet, total);
++        if (!bytes) {
++            *posted = true;
++            return 0;
++        }
++        if (bytes < HDR || bytes > total) return -1;
++    }
++    size_t n = which == RX ? bytes : total;
++    for (size_t i = 0, pos = 0; pos < n; ++i) {
++        size_t len = seg[i].len < n - pos ? seg[i].len : n - pos;
++        if (which == RX) memcpy(seg[i].ptr, v->packet + pos, len);
++        else memcpy(v->packet + pos, seg[i].ptr, len);
++        pos += len;
++    }
++    if (which == TX) ih_tx(stream, v->packet, total);
++    write_uint32_le(used + 4 + slot * 8, head);
++    write_uint32_le(used + 8 + slot * 8, (uint32_t)bytes);
++    atomic_store_uint16_le(used + 2, ++q->last);
++    // Publish used.idx before sampling callback suppression. Otherwise a
++    // driver enabling callbacks concurrently could miss the last completion.
++    if (!(v->isr & IRQ_USED)) {
++        atomic_fence_ex(ATOMIC_SEQ_CST);
++        if (!(atomic_load_uint16_le(avail) & 1)) set_isr(v, v->isr | IRQ_USED);
++    }
++    return 1;
++}
++
++static bool active(const struct vsock* v)
++{
++    return (v->status & (15 | FAILED | NEEDS_RESET)) == 15 &&
++           v->queues[RX].ready && v->queues[TX].ready && v->queues[EVENT].ready;
++}
++
++static void* vsock_worker(void* arg)
++{
++    struct vsock* v = arg;
++    struct ih_stream* stream = NULL;
++    struct pollfd idle = { .fd = v->wake, .events = POLLIN };
++    for (;;) {
++        bool posted = false, busy = false;
++        pthread_mutex_lock(&v->lock);
++        if (v->stopping) {
++            pthread_mutex_unlock(&v->lock);
++            break;
++        }
++        if (v->disconnect) {
++            v->disconnect = false;
++            pthread_mutex_unlock(&v->lock);
++            if (stream) ih_free(stream);
++            stream = NULL;
++            continue;
++        }
++        if (active(v)) {
++            if (!stream) stream = ih_create(v->port);
++            if (!stream) fault(v);
++            for (unsigned i = 0; stream && i < BATCH; ++i) {
++                posted = false;
++                int tx = transfer(v, stream, TX, &posted);
++                int rx = tx < 0 ? -1 : transfer(v, stream, RX, &posted);
++                if (rx < 0) {
++                    fault(v);
++                    break;
++                }
++                if (!tx && !rx) break;
++                busy = i + 1 == BATCH;
++            }
++            if (busy) {
++                struct queue* rx = &v->queues[RX];
++                posted = atomic_load_uint16_le(rx->ring[AVAIL].ptr + 2) != rx->last;
++            }
++        }
++        pthread_mutex_unlock(&v->lock);
++        if (busy) {
++            // Pump loopback sockets even while the transmit queue is full.
++            ih_wait(stream, -1, posted);
++            continue;
++        }
++        if (stream) ih_wait(stream, v->wake, posted);
++        else while (poll(&idle, 1, -1) < 0 && errno == EINTR) {}
++        uint64_t count;
++        while (read(v->wake, &count, sizeof(count)) < 0 && errno == EINTR) {}
++    }
++    if (stream) ih_free(stream);
++    return NULL;
++}
++
++static void reset_locked(struct vsock* v)
++{
++    v->status = v->select = v->dev_sel = v->drv_sel = 0;
++    v->features[0] = v->features[1] = 0;
++    memset(v->queues, 0, sizeof(v->queues));
++    set_isr(v, 0);
++    v->disconnect = true;
++    kick(v);
++}
++
++static void vsock_reset(rvvm_reg_dev_t* dev)
++{
++    struct vsock* v = rvvm_region_data(dev);
++    pthread_mutex_lock(&v->lock);
++    reset_locked(v);
++    pthread_mutex_unlock(&v->lock);
++}
++
++static void vsock_read(rvvm_reg_dev_t* dev, void* data, size_t size, size_t off)
++{
++    struct vsock* v = rvvm_region_data(dev);
++    uint32_t val = 0;
++    (void)size;
++    pthread_mutex_lock(&v->lock);
++    switch (off) {
++        case 0x000: val = 0x74726976; break; // virt
++        case 0x004: val = 2; break;
++        case 0x008: val = 19; break; // VIRTIO_ID_VSOCK
++        case 0x00c: val = 0x54414849; break; // IHAT
++        case 0x010: val = v->dev_sel == 1 ? 1 : 0; break; // VERSION_1 only
++        case 0x034: val = v->select < NQUEUE ? QMAX : 0; break;
++        case 0x044: val = v->select < NQUEUE && v->queues[v->select].ready; break;
++        case 0x060: val = v->isr; break;
++        case 0x070: val = v->status; break;
++        case 0x100: val = 3; break; // 64-bit little-endian guest CID
++        default: break;
++    }
++    pthread_mutex_unlock(&v->lock);
++    write_uint32_le(data, val);
++}
++
++static void vsock_write(rvvm_reg_dev_t* dev, const void* data, size_t size, size_t off)
++{
++    struct vsock* v = rvvm_region_data(dev);
++    uint32_t val = read_uint32_le(data);
++    (void)size;
++    pthread_mutex_lock(&v->lock);
++    struct queue* q = v->select < NQUEUE ? &v->queues[v->select] : NULL;
++    switch (off) {
++        case 0x014: v->dev_sel = val; break;
++        case 0x020:
++            if (v->drv_sel < 2 && !(v->status & FEATURES_OK)) v->features[v->drv_sel] = val;
++            break;
++        case 0x024: v->drv_sel = val; break;
++        case 0x030: v->select = val; break;
++        case 0x038:
++            if (q && !q->ready) q->num = val;
++            break;
++        case 0x044:
++            if (!q) break;
++            if (val == 1 && !q->ready) {
++                if (!setup_queue(v, q)) fault(v);
++                kick(v);
++            } else if (!val && q->ready) {
++                q->ready = false;
++                v->disconnect = true;
++                kick(v);
++            }
++            break;
++        case 0x050:
++            if (val < NQUEUE && v->queues[val].ready) kick(v);
++            break;
++        case 0x064: set_isr(v, v->isr & ~val); break;
++        case 0x070:
++            if (!val) {
++                reset_locked(v);
++                break;
++            }
++            v->status |= val & (15 | FAILED);
++            if (v->features[0] != 0 || v->features[1] != 1)
++                v->status &= ~(FEATURES_OK | DRIVER_OK);
++            if (v->status & FAILED) v->disconnect = true;
++            kick(v);
++            break;
++        case 0x080: case 0x084:
++        case 0x090: case 0x094:
++        case 0x0a0: case 0x0a4:
++            if (q && !q->ready) {
++                struct ring* r = &q->ring[(off - 0x080) >> 4];
++                if (off & 4) r->addr = (uint32_t)r->addr | ((uint64_t)val << 32);
++                else r->addr = (r->addr & 0xffffffff00000000ULL) | val;
++            }
++            break;
++        default: break;
++    }
++    pthread_mutex_unlock(&v->lock);
++}
++
++static void vsock_cleanup(rvvm_reg_dev_t* dev)
++{
++    struct vsock* v = rvvm_region_data(dev);
++    if (v->worker) {
++        pthread_mutex_lock(&v->lock);
++        v->stopping = true;
++        kick(v);
++        pthread_mutex_unlock(&v->lock);
++        rvvm_thread_join(v->worker);
++    }
++    set_isr(v, 0);
++    rvvm_irq_dealloc(v->intc, v->irq);
++    close(v->wake);
++    pthread_mutex_destroy(&v->lock);
++    free(v);
++}
++
++static const rvvm_reg_type_t vsock_type = {
++    .name = "ih-vsock", .read = vsock_read, .write = vsock_write,
++    .reset = vsock_reset, .cleanup = vsock_cleanup,
++    .min_size = 4, .max_size = 4,
++};
++
++bool ih_vsock_init(rvvm_machine_t* machine, uint16_t port)
++{
++    rvvm_fdt_node_t* soc = rvvm_get_fdt_soc(machine);
++    rvvm_irq_dev_t* intc = rvvm_get_intc(machine);
++    if (!soc || !intc || port < 1024) return false;
++    struct vsock* v = calloc(1, sizeof(*v));
++    if (!v) return false;
++    v->machine = machine;
++    v->port = port;
++    v->wake = eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK);
++    if (v->wake < 0 || pthread_mutex_init(&v->lock, NULL)) {
++        if (v->wake >= 0) close(v->wake);
++        free(v);
++        return false;
++    }
++    v->intc = intc;
++    v->irq = rvvm_irq_alloc(intc, 0);
++    if (!v->irq) {
++        close(v->wake);
++        pthread_mutex_destroy(&v->lock);
++        free(v);
++        return false;
++    }
++    rvvm_reg_desc_t desc = {
++        .addr = 0x10001000, .size = 0x1000, .data = v, .type = &vsock_type,
++    };
++    rvvm_reg_dev_t* dev = rvvm_region_init_auto(machine, &desc);
++    if (!dev) return false; // rvvm_region_init_auto called cleanup
++    v->worker = rvvm_thread_create_ex(vsock_worker, v, 512 * 1024);
++    if (!v->worker) {
++        rvvm_region_remove(dev);
++        return false;
++    }
++    rvvm_fdt_node_t* fdt = rvvm_fdt_init_reg("virtio_mmio", desc.addr);
++    rvvm_fdt_prop_set_reg(fdt, "reg", desc.addr, desc.size);
++    rvvm_fdt_prop_set_str(fdt, "compatible", "virtio,mmio");
++    rvvm_fdt_prop_set_flag(fdt, "dma-coherent");
++    rvvm_irq_fdt_describe(fdt, intc, v->irq);
++    rvvm_fdt_attach(soc, fdt);
++    return true;
++}
++
++#endif
+--- /dev/null
++++ b/src/devices/ih_vsock.h
+@@ -0,0 +1,11 @@
++/* SPDX-License-Identifier: GPL-3.0-or-later */
++#ifndef IH_VSOCK_H
++#define IH_VSOCK_H
++
++#include <rvvm/rvvm.h>
++
++#if defined(__linux__)
++bool ih_vsock_init(rvvm_machine_t* machine, uint16_t port);
++#endif
++
++#endif
+--- a/src/devices/tap_user.c
++++ b/src/devices/tap_user.c
+@@ -20,9 +20,9 @@
+ #include "utils.h"
+ 
+ #define GATEWAY_MAC ((const uint8_t*)"\x00\x08\x97\xDE\xC0\xDE")
+-#define GATEWAY_IP  ((const uint8_t*)"\xC0\xA8\x00\x01")
++#define GATEWAY_IP  ((const uint8_t*)"\x0A\xF5\x4D\x01")
+ 
+-#define CLIENT_IP   ((const uint8_t*)"\xC0\xA8\x00\x64")
++#define CLIENT_IP   ((const uint8_t*)"\x0A\xF5\x4D\x02")
+ 
+ // EtherType for Ethernet Packets
+ #define ETH2_IPv6       0x86DD
+@@ -99,6 +99,7 @@
+     uint32_t ack;
+     uint32_t seq_ack;
+     uint16_t window;
++    uint16_t local_mss;
+     uint8_t  state;
+     bool     win_full;
+ } tcp_ctx_t;
+@@ -486,6 +487,27 @@
+     return ((uint8_t*)seg) + sizeof(tcp_segment_t);
+ }
+ 
++// The private RTL8168b link supports an IP MTU up to 4074. Only use
++// larger TCP segments if the guest actually advertises the matching MSS.
++// The physical Wi-Fi and Android VPN MTUs are separate, unchanged paths.
++static uint16_t local_mss(const uint8_t* syn, size_t header)
++{
++    for (size_t off = TCP_HDR_SIZE; off < header;) {
++        uint8_t kind = syn[off++];
++        if (kind == 0) break;
++        if (kind == 1) continue;
++        if (off == header) break;
++        size_t len = syn[off++];
++        if (len < 2 || len - 2 > header - off) break;
++        if (kind == 2 && len == 4) {
++            uint16_t offered = read_uint16_be_m(syn + off);
++            return offered >= 3960 ? 3960 : 1460;
++        }
++        off += len - 2;
++    }
++    return 1460;
++}
++
+ static void tap_tcp_segment_gen(tap_dev_t* tap, tap_sock_t* ts, uint8_t flags, uint32_t seq_sub)
+ {
+     uint8_t frame[ETH2_HDR_SIZE + IPv4_HDR_SIZE + TCP_HDR_SIZE + 4];
+@@ -496,11 +518,11 @@
+     uint8_t* tcp = create_ipv4_frame(ipv4, TCP_HDR_SIZE + opt_size, IP_PROTO_TCP, dst->ip, src->ip);
+     uint8_t* opt = create_tcp_segment(tcp, flags, ts->tcp->seq - seq_sub, ts->tcp->ack, dst->port, src->port);
+     if (flags & TCP_FLAG_SYN) {
+-        // Change MSS to 1460
++        // Advertise the size accepted on this local connection.
+         tcp[12] = 0x60;
+         opt[0] = 2;
+         opt[1] = 4;
+-        write_uint16_be_m(opt + 2, 1460);
++        write_uint16_be_m(opt + 2, ts->tcp->local_mss ? ts->tcp->local_mss : 1460);
+     }
+     tcp_ipv4_checksum(ipv4, opt_size);
+     eth_send(tap, frame, ETH2_HDR_SIZE + IPv4_HDR_SIZE + TCP_HDR_SIZE + opt_size);
+@@ -611,6 +633,8 @@
+ 
+ static void handle_tcp(tap_dev_t* tap, const uint8_t* buffer, size_t size, net_addr_t* dst, net_addr_t* src)
+ {
++    // Iki Hat: accept only valid TCP packets for a single explicitly chosen endpoint.
++    if (size < TCP_HDR_SIZE || (buffer[12] >> 4) < 5 || (size_t)((buffer[12] >> 4) << 2) > size) return;
+     src->port         = read_uint16_be_m(buffer);
+     dst->port         = read_uint16_be_m(buffer + 2);
+     uint32_t seq      = read_uint32_be_m(buffer + 4);
+@@ -722,12 +746,16 @@
+         }
+     } else if (flags == TCP_FLAG_SYN) {
+         // Initiate new async connection
+-        net_sock_t* sock = net_tcp_connect(dst, NULL, false);
++        net_addr_t endpoint = *dst;
++        memcpy(endpoint.ip, "\x7f\x00\x00\x01", PLEN_IPv4);
++        net_sock_t* sock = net_tcp_connect(&endpoint, NULL, false);
++        if (sock) memcpy(net_sock_addr(sock)->ip, GATEWAY_IP, PLEN_IPv4);
+         if (sock) {
+             ts = safe_new_obj(tap_sock_t);
+             ts->sock = sock;
+             ts->addr = *src;
+             ts->tcp = safe_new_obj(tcp_ctx_t);
++            ts->tcp->local_mss = local_mss(buffer, data_off);
+             ts->tcp->state = TCP_STATE_SEND_OPEN;
+             ts->tcp->ack = seq + 1;
+             ts->tcp->window = window;
+@@ -766,6 +794,10 @@
+ 
+     memcpy(src.ip, buffer + 12, PLEN_IPv4);
+     memcpy(dst.ip, buffer + 16, PLEN_IPv4);
++    if (header_length < IPv4_HDR_SIZE || total_length - header_length < TCP_HDR_SIZE ||
++        memcmp(dst.ip, GATEWAY_IP, PLEN_IPv4) || memcmp(src.ip, CLIENT_IP, PLEN_IPv4) ||
++        buffer[9] != IP_PROTO_TCP || rvvm_getarg_int("hostport") < 1024 ||
++        read_uint16_be_m(buffer + header_length + 2) != rvvm_getarg_int("hostport")) return;
+     uint8_t proto = buffer[9];
+     switch (proto) {
+         case IP_PROTO_TCP:
+@@ -954,8 +986,10 @@
+         return;
+     }
+ 
+-    tcp_segment_t* seg = safe_malloc(sizeof(tcp_segment_t) + TAP_FRAME_SIZE);
+-    size_t size = TAP_FRAME_SIZE - TCP_WRAP_SIZE;
++    size_t size = ts->tcp->local_mss ? ts->tcp->local_mss : 1460;
++    size_t available = ts->tcp->window - (ts->tcp->seq - ts->tcp->seq_ack);
++    if (size > available) size = available;
++    tcp_segment_t* seg = safe_malloc(sizeof(tcp_segment_t) + TCP_WRAP_SIZE + size);
+     int32_t result = net_tcp_recv(ts->sock, tcp_seg_buffer(seg) + TCP_WRAP_SIZE, size);
+     if (result > 0) {
+         // Push a segment and buffer it for retransmit
+--- a/src/main.c
++++ b/src/main.c
+@@ -36,6 +36,7 @@
+ 
+ #include <devices/framebuffer.h>
+ #include <devices/i2c-oc.h>
++#include <devices/ih_vsock.h>
+ #include <devices/ns16550a.h>
+ #include <devices/rtl8169.h>
+ #include <devices/sound-hda.h>
+@@ -194,6 +195,7 @@
+         "    -nogpu           Disable GPU\n"
+         "    -nosound         Disable sound support\n"
+         "    -nonet           Disable networking\n"
++        "    -ihvsock         Attach İkiHat vsock for -hostport <1024..65535> (Linux)\n"
+         "    -serial     ...  Add more serial ports (Via pty/pipe path), or null\n"
+         "    -dtb        ...  Pass custom Device Tree Blob to the machine\n"
+         "    -dumpdtb    ...  Dump auto-generated DTB to file\n"
+@@ -376,6 +378,28 @@
+     }
+ #endif
+ 
++    if (rvvm_has_arg("ihvsock")) {
++        bool initialized = false;
++#if defined(__linux__)
++        const char* arg = rvvm_getarg("hostport");
++        uint32_t port = 0;
++        if (arg) {
++            size_t i = 0;
++            while (i < 5 && arg[i] >= '0' && arg[i] <= '9') {
++                port = port * 10 + (arg[i++] - '0');
++            }
++            if (!arg[i] && port >= 1024 && port <= 65535 && !rvvm_getarg("snapshot")) {
++                initialized = ih_vsock_init(machine, (uint16_t)port);
++            }
++        }
++#endif
++        if (!initialized) {
++            rvvm_error("Failed to attach İkiHat vsock (requires Linux, -hostport 1024..65535, no snapshot)");
++            rvvm_free_machine(machine);
++            return -1;
++        }
++    }
++
+     if (!rvvm_cli_configure(machine, bios, tap)) {
+         rvvm_error("Failed to initialize VM");
+         rvvm_free_machine(machine);
+--- a/src/rvjit/rvjit_emit.c
++++ b/src/rvjit/rvjit_emit.c
+@@ -827,6 +827,24 @@
+     regid_t hrs    = rvjit_map_reg(block, vaddr, REG_SRC);
+ 
+     rvjit64_native_addi(block, hvaddr, hrs, offset);
++#if defined(RVJIT_ARM64) && defined(__linux__) && !defined(USE_RV32) && RVVM_TLB_SIZE == 512
++    // The RV64 TLB index is bits [20:12]. Fuse the slot shift with
++    // the base addition, and the VPN shift with the permission check.
++    rvjit_arm64_insn_logic_reg2_immx(block, ARM64_INSN_UBFM, a2, hvaddr, 12, 20);
++    rvjit_arm64_insn_reg3_shift(block, ARM64_INSN_ADD, a2, VM_PTR_REG, a2, VM_TLB_SHIFT, ARM64_SHIFT_LSL);
++    rvjit64_native_ld(block, haddr, a2, VM_TLB_OFFSET + moff);
++    if (align > 1) {
++        // Ordinary integer accesses only. An unaligned LDR/STR is legal
++        // on normal AArch64 Linux memory. A carry into bit 12 means the
++        // access crosses a guest page, so bail out to the MMU as before.
++        rvjit64_native_andi(block, a3, hvaddr, 4095);
++        rvjit64_native_addi(block, a3, a3, align - 1);
++        rvjit_arm64_insn_reg3_shift(block, ARM64_INSN_EOR, haddr, haddr, hvaddr, 12, ARM64_SHIFT_LSR);
++        rvjit_arm64_insn_reg3_shift(block, ARM64_INSN_ORR, a3, haddr, a3, 12, ARM64_SHIFT_LSR);
++    } else {
++        rvjit_arm64_insn_reg3_shift(block, ARM64_INSN_EOR, a3, haddr, hvaddr, 12, ARM64_SHIFT_LSR);
++    }
++#else
+     rvjit64_native_srli(block, a3, hvaddr, 12);
+     rvjit64_native_andi(block, a2, a3, RVVM_TLB_MASK);
+     rvjit32_native_slli(block, a2, a2, VM_TLB_SHIFT);
+@@ -839,6 +857,7 @@
+     } else {
+         rvjit64_native_xor(block, a3, a3, haddr);
+     }
++#endif
+     branch_t l1 = rvjit64_native_beqz(block, a3, BRANCH_NEW, BRANCH_ENTRY);
+ 
+     rvjit_emit_end(block, LINKAGE_NONE);

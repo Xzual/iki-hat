@@ -1,0 +1,18 @@
+İki Hat 9.0 • 13 Aralık 2026
+
+ARM64 Linux (User-Mode Linux) dalı
+https://github.com/zalexdev/linux-um-arm64/tree/32e5e10b81d8882bdaf77b71e4106a941840c750
+Linux 7.2-rc4, GPL-2.0-only ve Linux syscall notu
+https://www.kernel.org/doc/html/latest/process/license-rules.html
+
+Çekirdek ve sürücü kaynakları APK ile birlikte sağlanan üç arşivdedir.
+IkiHat-9-kaynak.zip içinde vm/uml9, vm/uml-arm64, vm/armguest, vm/rt9,
+vm/launcher9, vm/rvvm, vm/kernel ve vm/guest dizinleri bulunur.
+IkiHat-9-ARM64-linux.tar.gz ARM64 dalının özgün kaynak kodudur.
+IkiHat-Linux-kaynak.zip Debian Linux 6.12.117 kaynaklarını içerir.
+9.0 değişiklikleri ARM64 ELF yerleşimi, özel vec0 başlatıcısı,
+isteğe bağlı USB-N14 toplu alımı, konuk ağı ve tanı sayaçlarını kapsar.
+GPL-2, LICENSE-GPL ve LICENSE-MPL metinleri lisanslar bölümündedir.
+Konuk başlatıcısı GPL-3.0-or-later, kullandığı RVVM ağ kodu MPL-2.0
+veya dosyalarda belirtilen lisans altındadır. ARM64 ve RISC-V Linux
+ayrı programlar olarak çalışır. Derleme yönergeleri kaynaklardadır.

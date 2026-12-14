@@ -1,0 +1,7 @@
+#!/bin/sh
+# The agent owns this foreground process. Start with the network disabled
+# so no authentication event can precede the agent's ATTACH.
+umask 077
+test -s /tmp/wpa.conf || exit 1
+ifconfig wlan0 up || exit 2
+exec wpa_supplicant -q -Dnl80211 -i wlan0 -c /tmp/wpa.conf

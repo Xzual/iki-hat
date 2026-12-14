@@ -1,0 +1,50 @@
+busybox 1.37.0-r21 GPL-2.0-only
+https://dl-cdn.alpinelinux.org/alpine/v3.22/main/riscv64/busybox-1.37.0-r21.apk
+SHA256 d73c37f90440fd6cc57fd03f11db5c75a8ba4a4e582854845b17e3ae9e1798b2
+https://github.com/alpinelinux/aports/tree/25f5fb6a37f4d6e90ed7605f669d419effd6eff2/main/busybox
+
+dbus-libs 1.16.6-r0 AFL-2.1 OR GPL-2.0-or-later
+https://dl-cdn.alpinelinux.org/alpine/v3.22/main/riscv64/dbus-libs-1.16.6-r0.apk
+SHA256 5f0fc09f0ac5ca5ac4dd71533a0b1c21d8fdee4c5194a4e43d7bd1017e4ebecb
+https://github.com/alpinelinux/aports/tree/381a25c709d4a3c46ee09af802464c08ec6b17e4/main/dbus
+
+libcrypto3 3.5.10-r0 Apache-2.0
+https://dl-cdn.alpinelinux.org/alpine/v3.22/main/riscv64/libcrypto3-3.5.10-r0.apk
+SHA256 a8ec03d57178c929f12b166be2a1a2bffb77cb8acdb5dafbbc17580cb7e3fb43
+https://github.com/alpinelinux/aports/tree/f8fa79965fd31253ef78cd8b81743935fb50ff5a/main/openssl
+
+libnl3 3.11.0-r0 LGPL-2.1-or-later
+https://dl-cdn.alpinelinux.org/alpine/v3.22/main/riscv64/libnl3-3.11.0-r0.apk
+SHA256 c21c47b8711ce87584ea7f3044149ac033fe87b4493c9cc1e93d78438c3dbe67
+https://github.com/alpinelinux/aports/tree/4084996615c2a6601e26eedde99e3ae66e7d6ab7/main/libnl3
+
+libssl3 3.5.10-r0 Apache-2.0
+https://dl-cdn.alpinelinux.org/alpine/v3.22/main/riscv64/libssl3-3.5.10-r0.apk
+SHA256 538dacde9651a19a0c8b39d95062e10c78240ebd6c92de65dc145ca197885cc2
+https://github.com/alpinelinux/aports/tree/f8fa79965fd31253ef78cd8b81743935fb50ff5a/main/openssl
+
+musl 1.2.5-r13 MIT
+https://dl-cdn.alpinelinux.org/alpine/v3.22/main/riscv64/musl-1.2.5-r13.apk
+SHA256 27760752b676b78f1edca22b7d933515ea9ed3596bb7378da8d2bb81c873a3e6
+https://github.com/alpinelinux/aports/tree/ddaf59b84bc6983a37d6e24d2210c2c4791642bb/main/musl
+
+pcsc-lite-libs 2.3.3-r0 BSD-3-Clause AND BSD-2-Clause AND ISC
+https://dl-cdn.alpinelinux.org/alpine/v3.22/main/riscv64/pcsc-lite-libs-2.3.3-r0.apk
+SHA256 fc760f5b29cbf8503a779b140648d67c2a49bcf2e9245873db891bc8f6e59da6
+https://github.com/alpinelinux/aports/tree/aca6cb57574714704f08b228f4db8c49fd1487de/main/pcsc-lite
+
+wpa_supplicant 2.11-r2 BSD-3-Clause
+https://dl-cdn.alpinelinux.org/alpine/v3.22/main/riscv64/wpa_supplicant-2.11-r2.apk
+SHA256 561d664a2a1e5062812041179410523ad6c7f5d544bb5442a93a4e0e33f2cb4e
+https://github.com/alpinelinux/aports/tree/734553e64effd8acbcee741df4d1651dcce1c440/main/wpa_supplicant
+
+wireless-regdb 2025.02.20-r0 ISC
+https://dl-cdn.alpinelinux.org/alpine/v3.22/main/riscv64/wireless-regdb-2025.02.20-r0.apk
+SHA256 586162b8692d182d38536e4528ed9744b8ddad7f83b769656c010e57d117c2a9
+https://github.com/alpinelinux/aports/tree/cafa843a5677eeff3d43128e714d589a4872e198/main/wireless-regdb
+
+https://raw.githubusercontent.com/wkennington/linux-firmware/master/rt2870.bin
+SHA256 251b8918391eac6415d60dca239e415aad0177e885376f2a17782e64fcbbe317
+https://raw.githubusercontent.com/wkennington/linux-firmware/master/LICENCE.ralink-firmware.txt
+https://alpinelinux.org/keys/alpine-devel@lists.alpinelinux.org-60ac2099.rsa.pub
+https://raw.githubusercontent.com/openssl/openssl/openssl-3.5.10/LICENSE.txt

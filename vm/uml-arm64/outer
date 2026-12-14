@@ -1,0 +1,18 @@
+#!/bin/sh
+export PATH=/bin
+/bin/busybox --install -s /bin
+mount -t proc proc /proc
+mount -t sysfs sysfs /sys
+mount -t devtmpfs devtmpfs /dev
+mkdir -p /dev/shm /dev/pts
+mount -t devpts devpts /dev/pts
+mount -t tmpfs tmpfs /dev/shm
+echo 'app:x:10001:10001::/app:/bin/sh' > /etc/passwd
+echo 'app:x:10001:' > /etc/group
+mkdir /app
+chown 10001:10001 /app
+exec </dev/console >/dev/console 2>&1
+echo "OUTER up"
+su app -s /bin/sh -c 'cd /app && export TMPDIR=/app HOME=/app && id && exec setpriv --nnp /bin/uml mem=160M panic=-1 con=null con0=null,fd:1 stub_exe=/bin/stub seccomp=auto initrd=/guest.gz init=/init'
+echo "UML rc=$?"
+poweroff -f

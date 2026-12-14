@@ -1,0 +1,31 @@
+#!/bin/sh
+[ "$interface" = "wlan0" ] || exit 1
+umask 077
+clear_lease() {
+    rm -f /tmp/bound
+    ip route del default dev wlan0 >/dev/null 2>&1 || :
+    ifconfig wlan0 0.0.0.0
+    : > /etc/resolv.conf
+}
+case "$1" in
+    deconfig|nak)
+        clear_lease
+        ;;
+    bound|renew)
+        [ -n "$ip" ] && [ -n "$router" ] && [ -n "$dns" ] || { clear_lease; exit 1; }
+        gw=${router%% *}
+        ifconfig wlan0 "$ip" netmask "${subnet:-255.255.255.0}" up || { clear_lease; exit 1; }
+        ip route replace default via "$gw" dev wlan0 || { clear_lease; exit 1; }
+        : > /etc/resolv.next
+        for ns in $dns; do
+            case "$ns" in
+                ""|*[!0-9.]*) continue ;;
+            esac
+            printf 'nameserver %s\n' "$ns" >> /etc/resolv.next
+        done
+        [ -s /etc/resolv.next ] || { clear_lease; exit 1; }
+        mv -f /etc/resolv.next /etc/resolv.conf || { clear_lease; exit 1; }
+        printf '%s %s\n' "$ip" "$gw" > /tmp/bound.next
+        mv -f /tmp/bound.next /tmp/bound
+        ;;
+esac

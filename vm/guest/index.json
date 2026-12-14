@@ -1,0 +1,83 @@
+{
+  "busybox": {
+    "P": "busybox",
+    "V": "1.37.0-r21",
+    "C": "Q1wVXqjI/qqZrMSCBmOjb/zEC90rY=",
+    "o": "busybox",
+    "c": "25f5fb6a37f4d6e90ed7605f669d419effd6eff2",
+    "U": "https://busybox.net/",
+    "L": "GPL-2.0-only"
+  },
+  "dbus-libs": {
+    "P": "dbus-libs",
+    "V": "1.16.6-r0",
+    "C": "Q1YGVfgSO+Ka0rO4IH7BCWWEMT+5I=",
+    "o": "dbus",
+    "c": "381a25c709d4a3c46ee09af802464c08ec6b17e4",
+    "U": "https://www.freedesktop.org/Software/dbus",
+    "L": "AFL-2.1 OR GPL-2.0-or-later"
+  },
+  "libcrypto3": {
+    "P": "libcrypto3",
+    "V": "3.5.10-r0",
+    "C": "Q1ZpPweo+7qAW3z0BdYn8uNeiriyc=",
+    "o": "openssl",
+    "c": "f8fa79965fd31253ef78cd8b81743935fb50ff5a",
+    "U": "https://www.openssl.org/",
+    "L": "Apache-2.0"
+  },
+  "libnl3": {
+    "P": "libnl3",
+    "V": "3.11.0-r0",
+    "C": "Q1Rjy23Ou4ct2xbUfbsv+H1LZnmBo=",
+    "o": "libnl3",
+    "c": "4084996615c2a6601e26eedde99e3ae66e7d6ab7",
+    "U": "http://www.infradead.org/~tgr/libnl/",
+    "L": "LGPL-2.1-or-later"
+  },
+  "libssl3": {
+    "P": "libssl3",
+    "V": "3.5.10-r0",
+    "C": "Q1r72rA91nseLXS9TXdR8HDFjGgJI=",
+    "o": "openssl",
+    "c": "f8fa79965fd31253ef78cd8b81743935fb50ff5a",
+    "U": "https://www.openssl.org/",
+    "L": "Apache-2.0"
+  },
+  "musl": {
+    "P": "musl",
+    "V": "1.2.5-r13",
+    "C": "Q1Qfl40Ai04XGebM+nry3jh7OfTdQ=",
+    "o": "musl",
+    "c": "ddaf59b84bc6983a37d6e24d2210c2c4791642bb",
+    "U": "https://musl.libc.org/",
+    "L": "MIT"
+  },
+  "pcsc-lite-libs": {
+    "P": "pcsc-lite-libs",
+    "V": "2.3.3-r0",
+    "C": "Q1m5MWdDbDdeuano4XMbnooUPtvzE=",
+    "o": "pcsc-lite",
+    "c": "aca6cb57574714704f08b228f4db8c49fd1487de",
+    "U": "https://pcsclite.apdu.fr/",
+    "L": "BSD-3-Clause AND BSD-2-Clause AND ISC"
+  },
+  "wpa_supplicant": {
+    "P": "wpa_supplicant",
+    "V": "2.11-r2",
+    "C": "Q1i9+evOb9isyYGRGXcNA89mUHl28=",
+    "o": "wpa_supplicant",
+    "c": "734553e64effd8acbcee741df4d1651dcce1c440",
+    "U": "https://w1.fi/wpa_supplicant/",
+    "L": "BSD-3-Clause"
+  },
+  "wireless-regdb": {
+    "P": "wireless-regdb",
+    "V": "2025.02.20-r0",
+    "C": "Q1AlRVFI+I/ThJUVTU9TZ3xEtDLPc=",
+    "o": "wireless-regdb",
+    "c": "cafa843a5677eeff3d43128e714d589a4872e198",
+    "U": "https://wireless.wiki.kernel.org/en/developers/regulatory/wireless-regdb",
+    "L": "ISC"
+  }
+}

@@ -1,0 +1,7 @@
+<resources>
+    <color name="quick_top">#0C5260</color>
+    <color name="quick_mid">#0A1A33</color>
+    <color name="quick_end">#2E2A63</color>
+    <color name="quick_fore">#F3FDFF</color>
+    <color name="quick_sub">#BECEFF</color>
+</resources>

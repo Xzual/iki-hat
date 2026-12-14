@@ -1,0 +1,287 @@
+--- a/drivers/net/wireless/ralink/rt2x00/rt2x00queue.h
++++ b/drivers/net/wireless/ralink/rt2x00/rt2x00queue.h
+@@ -405,6 +405,7 @@
+  *	device might be DMA'ing skbuffers. TX queues will accept skbuffers to
+  *	be transmitted and beacon queues will start beaconing the configured
+  *	beacons.
++ * @QUEUE_N14_RX: Use the bounded multi-record decoder on USB-N14 RX.
+  * @QUEUE_PAUSED: The queue has been started but is currently paused.
+  *	When this bit is set, the queue has been stopped in mac80211,
+  *	preventing new frames to be enqueued. However, a few frames
+@@ -413,6 +414,7 @@
+ enum data_queue_flags {
+ 	QUEUE_STARTED,
+ 	QUEUE_PAUSED,
++	QUEUE_N14_RX,
+ };
+ 
+ /**
+--- a/drivers/net/wireless/ralink/rt2x00/rt2x00usb.h
++++ b/drivers/net/wireless/ralink/rt2x00/rt2x00usb.h
+@@ -337,6 +337,9 @@
+ 	struct urb *urb;
+ };
+ 
++/* The driver and library must agree on both URB size and framing. */
++void rt2x00lib_n14_rx_init(struct data_queue *queue);
++
+ /**
+  * struct queue_entry_priv_usb_bcn: Per TX entry USB specific information
+  *
+--- a/drivers/net/wireless/ralink/rt2x00/rt2800usb.c
++++ b/drivers/net/wireless/ralink/rt2x00/rt2800usb.c
+@@ -27,6 +27,41 @@
+ #include "rt2800lib.h"
+ #include "rt2800.h"
+ #include "rt2800usb.h"
++
++static bool n14_rxagg;
++module_param(n14_rxagg, bool, 0444);
++MODULE_PARM_DESC(n14_rxagg, "Opt into high-speed ASUS USB-N14 USB RX aggregation");
++
++static bool n14_rx_active;
++static const struct kernel_param_ops n14_read_only = {
++	.get = param_get_bool,
++};
++module_param_cb(n14_rx_active, &n14_read_only, &n14_rx_active, 0444);
++MODULE_PARM_DESC(n14_rx_active, "USB-N14 RX aggregation register readback");
++
++static bool rt2800usb_n14_capable(struct rt2x00_dev *dev)
++{
++	struct usb_device *usb;
++	struct usb_host_interface *alt;
++	unsigned int i, maxp = 0;
++
++	if (!n14_rxagg || !rt2x00_rt(dev, RT5392))
++		return false;
++	usb = to_usb_device_intf(dev->dev);
++	if (le16_to_cpu(usb->descriptor.idVendor) != 0x0b05 ||
++	    le16_to_cpu(usb->descriptor.idProduct) != 0x17e8 ||
++	    usb->speed != USB_SPEED_HIGH)
++		return false;
++	/* Match rt2x00usb_find_endpoints, which selects the last bulk IN. */
++	alt = to_usb_interface(dev->dev)->cur_altsetting;
++	for (i = 0; i < alt->desc.bNumEndpoints; i++) {
++		const struct usb_endpoint_descriptor *ep = &alt->endpoint[i].desc;
++
++		if (usb_endpoint_is_bulk_in(ep))
++			maxp = usb_endpoint_maxp(ep);
++	}
++	return maxp == 512;
++}
+ 
+ /*
+  * Allow hardware encryption to be disabled.
+@@ -295,13 +330,15 @@
+ 
+ static int rt2800usb_enable_radio(struct rt2x00_dev *rt2x00dev)
+ {
++	bool n14 = test_bit(QUEUE_N14_RX, &rt2x00dev->rx->flags);
+ 	u32 reg = 0;
++	int ret;
+ 
+ 	if (unlikely(rt2800_wait_wpdma_ready(rt2x00dev)))
+ 		return -EIO;
+ 
+ 	rt2x00_set_field32(&reg, USB_DMA_CFG_PHY_CLEAR, 0);
+-	rt2x00_set_field32(&reg, USB_DMA_CFG_RX_BULK_AGG_EN, 0);
++	rt2x00_set_field32(&reg, USB_DMA_CFG_RX_BULK_AGG_EN, n14);
+ 	rt2x00_set_field32(&reg, USB_DMA_CFG_RX_BULK_AGG_TIMEOUT, 128);
+ 	/*
+ 	 * Total room for RX frames in kilobytes, PBF might still exceed
+@@ -310,15 +347,31 @@
+ 	rt2x00_set_field32(&reg, USB_DMA_CFG_RX_BULK_AGG_LIMIT,
+ 			   ((rt2x00dev->rx->limit * DATA_FRAME_SIZE)
+ 			    / 1024) - 3);
++	/* The low-level limit is expressed in 256-byte units in rt2800.h.
++	 * Leave ample PBF headroom even on revisions using KiB units.
++	 * Keep the original finite hardware timeout (128). */
++	if (n14)
++		rt2x00_set_field32(&reg, USB_DMA_CFG_RX_BULK_AGG_LIMIT, 8);
+ 	rt2x00_set_field32(&reg, USB_DMA_CFG_RX_BULK_EN, 1);
+ 	rt2x00_set_field32(&reg, USB_DMA_CFG_TX_BULK_EN, 1);
+ 	rt2x00usb_register_write(rt2x00dev, USB_DMA_CFG, reg);
+ 
+-	return rt2800_enable_radio(rt2x00dev);
++	ret = rt2800_enable_radio(rt2x00dev);
++	if (!ret && n14) {
++		u32 cfg = rt2x00usb_register_read(rt2x00dev, USB_DMA_CFG);
++
++		WRITE_ONCE(n14_rx_active,
++			   rt2x00_get_field32(cfg, USB_DMA_CFG_RX_BULK_AGG_EN) &&
++			   rt2x00_get_field32(cfg, USB_DMA_CFG_RX_BULK_AGG_LIMIT) == 8 &&
++			   rt2x00_get_field32(cfg, USB_DMA_CFG_RX_BULK_AGG_TIMEOUT) == 128);
++	}
++	return ret;
+ }
+ 
+ static void rt2800usb_disable_radio(struct rt2x00_dev *rt2x00dev)
+ {
++	if (test_bit(QUEUE_N14_RX, &rt2x00dev->rx->flags))
++		WRITE_ONCE(n14_rx_active, false);
+ 	rt2800_disable_radio(rt2x00dev);
+ }
+ 
+@@ -729,6 +782,8 @@
+ 		queue->desc_size = RXINFO_DESC_SIZE;
+ 		queue->winfo_size = rxwi_size;
+ 		queue->priv_size = sizeof(struct queue_entry_priv_usb);
++		if (rxwi_size == 16 && rt2800usb_n14_capable(rt2x00dev))
++			rt2x00lib_n14_rx_init(queue);
+ 		break;
+ 
+ 	case QID_AC_VO:
+--- a/drivers/net/wireless/ralink/rt2x00/rt2x00dev.c
++++ b/drivers/net/wireless/ralink/rt2x00/rt2x00dev.c
+@@ -20,6 +20,10 @@
+ 
+ #include "rt2x00.h"
+ #include "rt2x00lib.h"
++#if IS_ENABLED(CONFIG_RT2800USB)
++#include "rt2x00usb.h"
++#include "n14_rx.h"
++#endif
+ 
+ /*
+  * Utility functions.
+@@ -734,34 +738,13 @@
+ 	return 0;
+ }
+ 
+-void rt2x00lib_rxdone(struct queue_entry *entry, gfp_t gfp)
++static void rt2x00lib_rxframe(struct queue_entry *entry)
+ {
+ 	struct rt2x00_dev *rt2x00dev = entry->queue->rt2x00dev;
+ 	struct rxdone_entry_desc rxdesc;
+-	struct sk_buff *skb;
+ 	struct ieee80211_rx_status *rx_status;
+ 	unsigned int header_length;
+ 	int rate_idx;
+-
+-	if (!test_bit(DEVICE_STATE_PRESENT, &rt2x00dev->flags) ||
+-	    !test_bit(DEVICE_STATE_ENABLED_RADIO, &rt2x00dev->flags))
+-		goto submit_entry;
+-
+-	if (test_bit(ENTRY_DATA_IO_FAILED, &entry->flags))
+-		goto submit_entry;
+-
+-	/*
+-	 * Allocate a new sk_buffer. If no new buffer available, drop the
+-	 * received frame and reuse the existing buffer.
+-	 */
+-	skb = rt2x00queue_alloc_rxskb(entry, gfp);
+-	if (!skb)
+-		goto submit_entry;
+-
+-	/*
+-	 * Unmap the skb.
+-	 */
+-	rt2x00queue_unmap_skb(entry);
+ 
+ 	/*
+ 	 * Extract the RXD details.
+@@ -778,7 +761,7 @@
+ 		rt2x00_err(rt2x00dev, "Wrong frame size %d max %d\n",
+ 			   rxdesc.size, entry->queue->data_size);
+ 		dev_kfree_skb(entry->skb);
+-		goto renew_skb;
++		return;
+ 	}
+ 
+ 	/*
+@@ -857,8 +840,93 @@
+ 	rx_status->antenna = rt2x00dev->link.ant.active.rx;
+ 
+ 	ieee80211_rx_ni(rt2x00dev->hw, entry->skb);
+-
+-renew_skb:
++}
++
++#if IS_ENABLED(CONFIG_RT2800USB)
++/* A separate symbol keeps a modified driver from loading against a stock
++ * library that only knows how to consume one MPDU per transfer.
++ */
++void rt2x00lib_n14_rx_init(struct data_queue *queue)
++{
++	queue->limit = N14_RX_DEPTH;
++	queue->data_size = N14_RX_BYTES - queue->desc_size - queue->winfo_size;
++	set_bit(QUEUE_N14_RX, &queue->flags);
++}
++EXPORT_SYMBOL_GPL(rt2x00lib_n14_rx_init);
++
++static void rt2x00lib_n14_rxdone(struct queue_entry *entry, gfp_t gfp)
++{
++	struct queue_entry_priv_usb *priv = entry->priv_data;
++	struct queue_entry frame = { .queue = entry->queue,
++				     .entry_idx = entry->entry_idx };
++	unsigned int len = priv->urb->actual_length;
++	const u8 *data = entry->skb->data;
++	unsigned int count;
++	u8 rxd[4];
++
++	/* USB core has completed the URB. Its original linear skb stays
++	 * untouched and cannot be resubmitted until all copies are done.
++	 */
++	if (len > entry->skb->len)
++		return;
++	count = n14_rx_count(data, len);
++	while (count--) {
++		unsigned int size = n14_le16(data) + 8;
++		struct skb_frame_desc *desc;
++
++		/* Preserve the headroom and tailroom of rt2x00queue_alloc_rxskb.
++		 * Give each MPDU independent linear storage for in-place L2 pad
++		 * removal and hand ownership to the ordinary RX path once.
++		 */
++		frame.skb = __dev_alloc_skb(size + 20, gfp);
++		if (!frame.skb)
++			return;
++		skb_reserve(frame.skb, 12);
++		skb_put_data(frame.skb, data, size);
++		desc = get_skb_frame_desc(frame.skb);
++		memset(desc, 0, sizeof(*desc));
++		desc->desc = rxd;
++		desc->desc_len = sizeof(rxd);
++		rt2x00lib_rxframe(&frame);
++		data += size;
++	}
++}
++#endif
++
++void rt2x00lib_rxdone(struct queue_entry *entry, gfp_t gfp)
++{
++	struct rt2x00_dev *rt2x00dev = entry->queue->rt2x00dev;
++	struct sk_buff *skb;
++
++	if (!test_bit(DEVICE_STATE_PRESENT, &rt2x00dev->flags) ||
++	    !test_bit(DEVICE_STATE_ENABLED_RADIO, &rt2x00dev->flags))
++		goto submit_entry;
++
++	if (test_bit(ENTRY_DATA_IO_FAILED, &entry->flags))
++		goto submit_entry;
++
++#if IS_ENABLED(CONFIG_RT2800USB)
++	if (test_bit(QUEUE_N14_RX, &entry->queue->flags)) {
++		rt2x00lib_n14_rxdone(entry, gfp);
++		goto submit_entry;
++	}
++#endif
++
++	/*
++	 * Allocate a new sk_buffer. If no new buffer available, drop the
++	 * received frame and reuse the existing buffer.
++	 */
++	skb = rt2x00queue_alloc_rxskb(entry, gfp);
++	if (!skb)
++		goto submit_entry;
++
++	/*
++	 * Unmap the skb.
++	 */
++	rt2x00queue_unmap_skb(entry);
++
++	rt2x00lib_rxframe(entry);
++
+ 	/*
+ 	 * Replace the skb with the freshly allocated one.
+ 	 */

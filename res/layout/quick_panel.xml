@@ -1,0 +1,16 @@
+<LinearLayout xmlns:android="http://schemas.android.com/apk/res/android"
+    android:layout_width="match_parent" android:layout_height="match_parent" android:background="@drawable/quick_back"
+    android:gravity="center" android:orientation="vertical" android:padding="8dp">
+    <LinearLayout android:layout_width="match_parent" android:layout_height="0dp" android:layout_weight="1"
+        android:orientation="vertical" android:gravity="center" android:id="@+id/quick_open">
+        <TextView android:layout_width="wrap_content" android:layout_height="wrap_content" android:textSize="17sp"
+            android:textStyle="bold" android:text="İki Hat" android:drawableStart="@drawable/quick_icon" android:drawableTint="@color/quick_fore"
+            android:drawablePadding="6dp" android:gravity="center" android:maxLines="1" android:textColor="@color/quick_fore"/>
+        <TextView android:layout_width="match_parent" android:layout_height="wrap_content" android:textSize="13sp"
+            android:gravity="center" android:ellipsize="end" android:maxLines="1" android:text="VPN kapalı"
+            android:id="@+id/quick_status" android:textColor="@color/quick_sub"/>
+    </LinearLayout>
+    <TextView android:layout_width="match_parent" android:layout_height="48dp" android:textSize="14sp" android:maxLines="1"
+        android:textStyle="bold" android:gravity="center" android:text="VPN’i başlat" android:textColor="#082C2C"
+        android:id="@+id/quick_action" android:background="@drawable/quick_button" android:clickable="true"/>
+</LinearLayout>

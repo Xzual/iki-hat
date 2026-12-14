@@ -1,0 +1,21 @@
+#!/bin/sh
+export PATH=/bin:/sbin:/usr/bin
+umask 077
+mount -t devtmpfs devtmpfs /dev || exit 1
+exec </dev/null
+mount -t proc proc /proc || exit 1
+mount -t sysfs sysfs /sys || exit 1
+mount -t tmpfs -o mode=0700,size=4m tmpfs /tmp || exit 1
+mount -t tmpfs -o mode=0700,size=1m tmpfs /run || exit 1
+echo "IH:INIT"
+ifconfig lo up
+if ifconfig vec0 10.245.77.2 netmask 255.255.255.0 mtu 1500 up; then
+    echo "IH:VEC"
+    /linkagent
+else
+    echo "IH:VEC_ERROR"
+fi
+rm -f /tmp/wpa.conf
+echo "IH:END"
+/bin/busybox poweroff -f
+exit 1

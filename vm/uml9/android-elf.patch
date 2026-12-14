@@ -1,0 +1,105 @@
+--- a/arch/um/Makefile
++++ b/arch/um/Makefile
+@@ -131,7 +131,8 @@
+ archprepare:
+ 	$(Q)$(MAKE) $(build)=$(HOST_DIR)/um include/generated/user_constants.h
+ 
+-LINK-$(CONFIG_LD_SCRIPT_STATIC) += -static
++# IkiHat 2026-12-13. Keep the executable text load aligned on 16 KiB hosts.
++LINK-$(CONFIG_LD_SCRIPT_STATIC) += -static -Wl,-z,max-page-size=16384
+ LINK-$(CONFIG_LD_SCRIPT_DYN) += -no-pie
+ LINK-$(CONFIG_LD_SCRIPT_DYN_RPATH) += -Wl,-rpath,/lib
+ 
+--- a/arch/um/kernel/uml.lds.S
++++ b/arch/um/kernel/uml.lds.S
+@@ -15,24 +15,13 @@
+ }
+ 
+ /*
+- * One loadable segment for the whole binary.
+- *
+- * Without this, lld gives every permission group its own PT_LOAD and takes the
+- * addresses from this script, so any group that starts mid-page yields two
+- * segments sharing a page. load_elf_binary() maps ET_EXEC segments with
+- * MAP_FIXED_NOREPLACE; the second mmap of a shared page returns -EEXIST, and
+- * since that happens after the point of no return the kernel can only SIGSEGV
+- * the process. It presents as a bare "Segmentation fault" with no output and a
+- * PC that is already unmapped.
+- *
+- * bfd ld merged these into a single RWE segment, which is why UML never had to
+- * think about it and why this only shows up when linking with lld -- as the
+- * Android NDK does. Asking for one segment explicitly reproduces the layout
+- * that has always worked, rather than page-aligning a dozen boundaries that
+- * come from macros and will drift.
++ * IkiHat 2026-12-13. Use separate page-aligned code and data segments.
++ * Keep ELF headers mapped and prevent overlapping loads on 16 KiB hosts.
+  */
+ PHDRS {
+-  all PT_LOAD FILEHDR PHDRS FLAGS(7);   /* RWX, and map the ELF headers too */
++  code PT_LOAD FILEHDR PHDRS FLAGS(5);
++  data PT_LOAD FLAGS(6);
++  stack PT_GNU_STACK FLAGS(6);
+   note PT_NOTE FLAGS(4);
+   tls PT_TLS FLAGS(4);
+ }
+@@ -52,7 +41,7 @@
+   . = ALIGN(PAGE_SIZE);
+ 
+   _text = .;
+-  INIT_TEXT_SECTION(0) :all
++  INIT_TEXT_SECTION(0) :code
+ 
+   .text      :
+   {
+@@ -62,6 +51,7 @@
+     LOCK_TEXT
+     IRQENTRY_TEXT
+     SOFTIRQENTRY_TEXT
++    EXIT_TEXT
+     *(.fixup)
+     /* .gnu.warning sections are handled specially by elf32.em.  */
+     *(.gnu.warning)
+@@ -92,6 +82,8 @@
+ 	PROVIDE_HIDDEN(__rela_iplt_end = .);
+   }
+ 
++  . = ALIGN(PAGE_SIZE);
++  .uml_data_start : { BYTE(0) } :data
+   #include <asm/common.lds.S>
+ 
+   __init_begin = .;
+@@ -180,12 +172,12 @@
+   .eh_frame       : { KEEP (*(.eh_frame)) }
+   .dynamic       : { *(.dynamic) }
+   . = ALIGN(PAGE_SIZE);
+-  .tdata	  : { *(.tdata .tdata.* .gnu.linkonce.td.*) } :all :tls
+-  .tbss		  : { *(.tbss .tbss.* .gnu.linkonce.tb.*) *(.tcommon) } :all :tls
++  .tdata	  : { *(.tdata .tdata.* .gnu.linkonce.td.*) } :data :tls
++  .tbss		  : { *(.tbss .tbss.* .gnu.linkonce.tb.*) *(.tcommon) } :data :tls
+   /* We want the small data sections together, so single-instruction offsets
+      can access them all, and initialized data all before uninitialized, so
+      we can shorten the on-disk segment size.  */
+-  .sdata     : { *(.sdata) } :all
++  .sdata     : { *(.sdata) } :data
+   _edata  =  .;
+   PROVIDE (edata = .);
+   . = ALIGN(PAGE_SIZE);
+--- a/arch/um/kernel/skas/Makefile
++++ b/arch/um/kernel/skas/Makefile
+@@ -32,14 +32,8 @@
+ 			   $(filter-out $(UM_GPROF_OPT) $(UM_GCOV_OPT),$(KBUILD_CFLAGS)) $(STUB_EXE_LDFLAGS) \
+ 			   $(filter %.o,$^)
+ 
+-# --no-rosegment: lld gives read-only data its own PT_LOAD, and with -n
+-# (nmagic, no page alignment) the two segments end up sharing a page. The
+-# kernel maps ET_EXEC segments with MAP_FIXED_NOREPLACE, so the second mmap of
+-# that page returns -EEXIST and the exec fails after the point of no return --
+-# which surfaces as the *guest* failing to start with -ENOMEM, because
+-# start_userspace() cannot exec the stub. Merging rodata into the text segment
+-# leaves one loadable segment, which is what -n was written for.
+-STUB_EXE_LDFLAGS = -Wl,-n -Wl,--no-rosegment -static
++# IkiHat 2026-12-13. Give the single executable load explicit 16 KiB alignment.
++STUB_EXE_LDFLAGS = -Wl,-z,max-page-size=16384 -Wl,--no-rosegment -static
+ 
+ targets += stub_exe.dbg stub_exe $(stub_exe_objs-y)
+ 

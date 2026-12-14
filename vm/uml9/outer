@@ -1,0 +1,18 @@
+#!/bin/sh
+export PATH=/bin
+/bin/busybox --install -s /bin
+mount -t proc proc /proc
+mount -t sysfs sysfs /sys
+mount -t devtmpfs devtmpfs /dev
+mkdir -p /dev/shm /dev/pts
+mount -t devpts devpts /dev/pts
+mount -t tmpfs tmpfs /dev/shm
+ifconfig lo up
+echo 'app:x:10001:10001::/app:/bin/sh' > /etc/passwd
+echo 'app:x:10001:' > /etc/group
+mkdir -m 700 /app
+chown 10001:10001 /app
+exec </dev/console >/dev/console 2>&1
+su app -s /bin/sh -c 'cd /app && export TMPDIR=/app HOME=/app && id && exec setpriv --nnp /bin/host @HT@ @AGG@'
+echo "TEST_HOST_EXIT $?"
+poweroff -f

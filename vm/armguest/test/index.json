@@ -1,0 +1,20 @@
+{
+  "dnsmasq": {
+    "P": "dnsmasq",
+    "V": "2.91-r1",
+    "C": "Q19qCBaIM4gFudYTe1/k1xgp8k32Q=",
+    "c": "aa94dc017c99478480f5bac95a8cff1b0d4af9f0",
+    "o": "dnsmasq",
+    "L": "GPL-2.0-or-later",
+    "sha256": "ec069c9239a2b3efa19ef023c05ebeafd31e04d6c78610380766e25ab368b4a5"
+  },
+  "hostapd": {
+    "P": "hostapd",
+    "V": "2.11-r4",
+    "C": "Q10vH1aNWGyCfYUXXa9AyRoIz3XwQ=",
+    "c": "f6e4cdf0245ddfb478e2b58905a7c5ab8bb34838",
+    "o": "hostapd",
+    "L": "BSD-3-Clause",
+    "sha256": "0dcecc1ab2c9636fb797253a249eec857a275b04b24b1e33ca9aeca2c39b6455"
+  }
+}

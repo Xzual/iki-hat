@@ -1,0 +1,12 @@
+#!/bin/sh
+export PATH=/bin
+/bin/busybox --install -s /bin
+mount -t proc proc /proc
+mount -t sysfs sysfs /sys
+mount -t devtmpfs devtmpfs /dev
+echo IKIHAT_UML_INIT_OK
+uname -a
+ifconfig lo up
+/bin/probe
+echo "probe rc=$?"
+poweroff -f
